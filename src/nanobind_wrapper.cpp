@@ -1,6 +1,8 @@
 #include "ChebTools/ChebTools.h"
 #include "ChebTools/speed_tests.h"
 
+#include <sstream>
+
 #include <nanobind/nanobind.h>
 #include <nanobind/operators.h>
 #include <nanobind/stl/string.h>
@@ -8,6 +10,7 @@
 #include <nanobind/stl/function.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/tuple.h>
+#include <nanobind/stl/map.h>
 #include <nanobind/eigen/dense.h>
 
 namespace nb = nanobind;
@@ -64,6 +67,38 @@ auto Clenshaw2DEigen(const MatType& a, double x, double y) {
 
 void init_ChebTools(nb::module_ &m){
 
+    m.attr("bernstein_max_degree") = bernstein::max_degree;
+
+    nb::class_<bernstein::BernsteinData>(m, "BernsteinData")
+        .def_ro("b", &bernstein::BernsteinData::b, "Bernstein coefficients")
+        .def_ro("tol", &bernstein::BernsteinData::tol, "Error bounds of the coefficients")
+        .def_ro("bmin", &bernstein::BernsteinData::bmin, "Minimum coefficient")
+        .def_ro("bmax", &bernstein::BernsteinData::bmax, "Maximum coefficient")
+        ;
+
+    nb::class_<bernstein::Root>(m, "BernsteinRoot")
+        .def_ro("x", &bernstein::Root::x)
+        .def_ro("certified", &bernstein::Root::certified, "True if the root is proven to be the only one in [xlo, xhi]")
+        .def_ro("xlo", &bernstein::Root::xlo)
+        .def_ro("xhi", &bernstein::Root::xhi)
+        .def("__repr__", [](const bernstein::Root& r) {
+            std::ostringstream ss;
+            ss.precision(17);
+            ss << "BernsteinRoot(x=" << r.x << ", certified=" << (r.certified ? "True" : "False") << ", xlo=" << r.xlo << ", xhi=" << r.xhi << ")";
+            return ss.str();
+        })
+        ;
+
+    using IsolateOptions = bernstein::IsolateOptions;
+    nb::class_<IsolateOptions>(m, "BernsteinIsolateOptions")
+        .def("__init__", [](IsolateOptions* self, int depth_unknown, int depth_max, int node_budget) {
+            new (self) IsolateOptions{ depth_unknown, depth_max, node_budget };
+        }, "depth_unknown"_a = IsolateOptions().depth_unknown, "depth_max"_a = IsolateOptions().depth_max, "node_budget"_a = IsolateOptions().node_budget)
+        .def_rw("depth_unknown", &IsolateOptions::depth_unknown, "Subdivision depth at which to give up if some signs are unknown")
+        .def_rw("depth_max", &IsolateOptions::depth_max, "Subdivision depth at which to give up in any case")
+        .def_rw("node_budget", &IsolateOptions::node_budget, "Number of intervals after which no more subdivisions are made")
+        ;
+
     nb::class_<ChebyshevExpansion>(m, "ChebyshevExpansion")
         .def(nb::init<const std::vector<double> &, double, double>())
         .def(nb::self + nb::self)
@@ -91,6 +126,9 @@ void init_ChebTools(nb::module_ &m){
         .def("real_roots_UH", &ChebyshevExpansion::real_roots_UH)
         .def("real_roots_time", &ChebyshevExpansion::real_roots_time)
         .def("real_roots_approx", &ChebyshevExpansion::real_roots_approx)
+        .def("bernstein_coeffs", &ChebyshevExpansion::bernstein_coeffs, "The Bernstein coefficients of this expansion on its domain, with error bounds")
+        .def("real_roots_bernstein", &ChebyshevExpansion::real_roots_bernstein, "tol"_a = 0.0, "Isolate the real roots in [xmin, xmax]")
+        .def("may_have_roots_bernstein", &ChebyshevExpansion::may_have_roots_bernstein, "tol"_a = 0.0, "If False, there is certainly no root in [xmin, xmax]")
         .def("is_monotonic", &ChebyshevExpansion::is_monotonic)
         .def("has_real_roots_Descartes", &ChebyshevExpansion::has_real_roots_Descartes)
         .def("to_monomial_increasing", &ChebyshevExpansion::to_monomial_increasing)
@@ -151,6 +189,11 @@ void init_ChebTools(nb::module_ &m){
     m.def("Eigen_setNbThreads", [](int Nthreads) { return Eigen::setNbThreads(Nthreads); });
     m.def("get_monomial_from_Cheb_basis", &get_monomial_from_Cheb_basis);
     m.def("count_sign_changes", &count_sign_changes);
+
+    m.def("bernstein_root_speed_test", &bernstein_root_speed_test, "coll"_a, "yvals"_a, "N"_a);
+    m.def("bernstein_conversion_matrix", [](int degree) -> Eigen::MatrixXd { return bernstein::conversion_matrix(degree); }, "degree"_a, "The matrix that converts Chebyshev coefficients to Bernstein coefficients");
+    m.def("bernstein_isolate_roots", &bernstein::isolate_roots, "ce"_a, "data"_a, "y"_a = 0.0, "opts"_a = bernstein::IsolateOptions{}, "The real roots of ce - y, in coordinates scaled to [-1,1]");
+    m.def("bernstein_real_roots_with_fallback", [](const ChebyshevExpansion& ce, double y) { return bernstein::real_roots_with_fallback(ce, y); }, "ce"_a, "y"_a = 0.0, "The real roots of ce - y in [xmin, xmax]");
 
     m.def("Clenshaw2DEigen", &Clenshaw2DEigen<Eigen::Ref<const Eigen::ArrayXXd>>, "cmat"_a.noconvert(), "x"_a, "y"_a);
     m.def("Clenshaw2DEigencomplex", &Clenshaw2DEigen<Eigen::Ref<const Eigen::ArrayXXcd>>, "cmat"_a.noconvert(), "x"_a, "y"_a);

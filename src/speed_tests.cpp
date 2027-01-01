@@ -96,3 +96,28 @@ Eigen::MatrixXd eigs_speed_test(std::vector<std::size_t> &Nvec, std::size_t Nrep
     }
     return results;
 }
+
+std::map<std::string, double> bernstein_root_speed_test(const ChebyshevCollection &coll, const Eigen::VectorXd &yvals, long N) {
+    std::map<std::string, double> output;
+    const auto &exps = coll.get_exps();
+    std::size_t Nroots = 0;
+    auto timeit = [&](const std::string &name, const auto &count_roots) {
+        auto startTime = std::chrono::steady_clock::now();
+        for (long i = 0; i < N; ++i) {
+            for (Eigen::Index j = 0; j < yvals.size(); ++j) { Nroots += count_roots(yvals[j]); }
+        }
+        auto endTime = std::chrono::steady_clock::now();
+        output[name] = std::chrono::duration<double>(endTime - startTime).count() / (N*yvals.size())*1e6;
+    };
+    // Sum over the expansions of the number of roots found by the function
+    auto each = [&](const auto &f) {
+        return [&exps, f](double y) { std::size_t n = 0; for (const auto &ex : exps) { n += f(ex, y).size(); } return n; };
+    };
+    timeit("eigenvalues", each([](const ChebyshevExpansion &ex, double y) { return (ex - y).real_roots(true); }));
+    timeit("real_roots2", each([](const ChebyshevExpansion &ex, double y) { return (ex - y).real_roots2(true); }));
+    timeit("Bernstein", each([](const ChebyshevExpansion &ex, double y) { return bernstein::real_roots_with_fallback(ex, y); }));
+    timeit("Bernstein[precomputed]", [&](double y) { return coll.solve_for_x(y).size(); });
+    // So that the calls are not optimized away
+    volatile std::size_t sink = Nroots; (void)sink;
+    return output;
+}

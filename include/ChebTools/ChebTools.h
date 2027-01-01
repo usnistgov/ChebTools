@@ -10,6 +10,7 @@
 #include <iostream>
 
 #include "ChebTools/roots.h"
+#include "ChebTools/bernstein.h"
 
 namespace ChebTools{
 
@@ -369,6 +370,23 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
         */
         std::vector<double> real_roots2(bool only_in_domain = true) const;
 
+        /// The Bernstein coefficients of this expansion on its domain, with error bounds
+        bernstein::BernsteinData bernstein_coeffs() const;
+
+        /**
+        * @brief Isolate the real roots in [xmin, xmax] with the Bernstein form of the expansion
+        * @param tol Absolute tolerance on the value of the expansion, added to the rounding error bounds
+        *
+        * Throws std::invalid_argument if the degree is larger than bernstein::max_degree
+        */
+        std::vector<bernstein::Root> real_roots_bernstein(double tol = 0) const;
+
+        /**
+        * @brief If false, the expansion certainly has no root in [xmin, xmax]
+        * @param tol Absolute tolerance on the value of the expansion, added to the rounding error bounds
+        */
+        bool may_have_roots_bernstein(double tol = 0) const;
+
         /**
         * @brief Calculate the value (only one) of x in [xmin, xmax] for which the expansion value is equal to given value
         *
@@ -561,6 +579,16 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
         using Container = std::vector<ChebyshevExpansion>;
     private:
         Container m_exps;
+        /// Bernstein form of each expansion, empty if its degree is too high. Cleared in get_exps_mutable, in which
+        /// case the conversion is done when needed
+        std::vector<bernstein::BernsteinData> m_bernstein;
+
+        /// The roots of m_exps[i] - y in the domain of that expansion
+        std::vector<double> real_roots_piece(std::size_t i, double y) const {
+            const auto& ex = m_exps[i];
+            const bool cached = i < m_bernstein.size() && m_bernstein[i].b.size() > 0;
+            return bernstein::real_roots_with_fallback(ex, y, cached ? &m_bernstein[i] : nullptr);
+        }
 
     public:
         /// Return the index of the expansion that is desired
@@ -589,6 +617,9 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
                     throw std::invalid_argument("expansions are not sorted in increasing values of x");
                 }
             }
+            for (const auto& ex : m_exps) {
+                m_bernstein.push_back((ex.coef().size() - 1 <= bernstein::max_degree) ? ex.bernstein_coeffs() : bernstein::BernsteinData{});
+            }
         };
         /// Get a const reference to the set of expansions
         const auto & get_exps() const {
@@ -596,7 +627,9 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
         }
 
         /// Get a mutable reference to the set of expansions
+        /// Root finding is slower afterwards, because the cached Bernstein coefficients could be out of date
         auto& get_exps_mutable() {
+            m_bernstein.clear();
             return m_exps;
         }
         
@@ -622,7 +655,7 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
         auto get_extrema() const {
             std::vector<double> x;
             for (auto& ex : m_exps) {
-                for (auto rt : ex.deriv(1).real_roots(true)) {
+                for (auto rt : bernstein::real_roots_with_fallback(ex.deriv(1))) {
                     x.push_back(rt);
                 }
             }
@@ -712,9 +745,8 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
 
         auto solve_for_x(double y) const {
             std::vector<double> solns;
-            for (auto& ex : m_exps) {
-                bool only_in_domain = true;
-                for (auto& rt : (ex - y).real_roots2(only_in_domain)) {
+            for (std::size_t i = 0; i < m_exps.size(); ++i) {
+                for (auto& rt : real_roots_piece(i, y)) {
                     solns.emplace_back(rt);
                 }
             }
@@ -766,7 +798,8 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
                 else if (std::abs(y - ynodes[ynodes.size() - 1]) < ytol && assume_monotonic) { xsolns = { xmin_ }; }
                 else {
                     // Solve for values of x given this value of y
-                    for (auto& ex : m_exps) {
+                    for (std::size_t i = 0; i < m_exps.size(); ++i) {
+                        const auto& ex = m_exps[i];
                         if (assume_monotonic) {
                             auto yvals = ex.get_node_function_values();
                             auto ymin = yvals(0), ymax = yvals(yvals.size() - 1);
@@ -779,9 +812,12 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
                         }
                         else {
                             if (ranges_overlap(ex.xmin(), ex.xmax(), xmin, xmax)) {
-                                bool only_in_domain = true;
-                                for (auto& rt : (ex - y).real_roots2(only_in_domain)) {
-                                    xsolns.emplace_back(rt);
+                                // A solution at the edge shared with the previous expansion can be found in both of them,
+                                // but it is only one solution
+                                const double edge_tol = 1e-12*(ex.xmax() - ex.xmin());
+                                for (auto& rt : real_roots_piece(i, y)) {
+                                    const bool repeated = !xsolns.empty() && std::abs(rt - ex.xmin()) <= edge_tol && std::abs(rt - xsolns.back()) <= edge_tol;
+                                    if (!repeated) { xsolns.emplace_back(rt); }
                                 }
                                 bool no_solns = xsolns.empty();
                                 if (no_solns){

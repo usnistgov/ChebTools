@@ -67,6 +67,10 @@ jobs:
   testpypi-publish:
     name: Upload to TestPyPI
     needs: [merge_wheels]
+
+    # Only when something is merged into master, and not for every branch and pull request
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+
     runs-on: ubuntu-latest
     environment:
       name: testpypi

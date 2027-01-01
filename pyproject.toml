@@ -7,7 +7,7 @@ name = "ChebTools"
 description = "Tools for working with Chebyshev expansion"
 readme = "README.md"
 requires-python = ">=3.8"
-version = "1.13.0"
+version = "1.14.0"
 authors = [
     { name = "Ian Bell", email = "ian.bell@nist.gov" },
 ]
@@ -40,3 +40,13 @@ build.verbose = true
 CHEBTOOLS_NO_MONOLITH = true
 CHEBTOOLS_NO_CATCH = true
 CHEBTOOLS_NANOBIND = true
+
+[tool.cibuildwheel]
+test-requires = ["pytest", "numpy"]
+test-command = "pytest {project}/tests"
+# The x86_64 half is tested under Rosetta, where the wrong architecture of numpy gets loaded
+test-skip = "*-macosx_universal2:x86_64"
+
+[tool.cibuildwheel.linux]
+# Recent numpy has no wheels for the manylinux2014 image; use an older one rather than compile it
+environment = { PIP_ONLY_BINARY = "numpy" }
