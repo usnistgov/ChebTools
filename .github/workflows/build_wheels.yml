@@ -49,7 +49,9 @@ jobs:
           CIBW_ARCHS: auto64
           CIBW_ARCHS_MACOS: universal2
           CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET=10.15
-          CIBW_SKIP: "*musllinux* *pypy* *pp*"
+          # The abi3 wheel is for 3.12 and later; 3.11 uses the source distribution
+          CIBW_BUILD: "cp312-*"
+          CIBW_SKIP: "*musllinux*"
 
       - name: Check wheels
         run: python -m twine check wheelhouse/*.whl
@@ -101,9 +103,40 @@ jobs:
       - name: Test
         run: python -m pytest tests
 
+  # There is no wheel for Python 3.11, so show that the source distribution compiles there
+  test_sdist:
+    name: Test source distribution on ${{ matrix.os }}, Python 3.11
+    needs: build_wheels
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macOS-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # The source distribution is made in the Windows job
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-windows-latest
+          path: wheelhouse
+
+      - name: Compile and install
+        shell: bash
+        run: |
+          python -m pip install --only-binary :all: numpy pytest
+          python -m pip install -v --no-deps wheelhouse/*.tar.gz
+
+      - name: Test
+        run: python -m pytest tests
+
   merge_wheels:
    runs-on: ubuntu-latest
-   needs: [build_wheels, test_abi3]
+   needs: [build_wheels, test_abi3, test_sdist]
    steps:
      - name: Merge Artifacts
        uses: actions/upload-artifact/merge@v4
