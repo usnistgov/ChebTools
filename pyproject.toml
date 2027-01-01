@@ -51,5 +51,4 @@ test-command = "pytest {project}/tests"
 test-skip = "*-macosx_universal2:x86_64"
 
 [tool.cibuildwheel.linux]
-# Recent numpy has no wheels for the manylinux2014 image; use an older one rather than compile it
-environment = { PIP_ONLY_BINARY = "numpy" }
+manylinux-x86_64-image = "manylinux_2_28"
