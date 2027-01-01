@@ -7,7 +7,7 @@ name = "ChebTools"
 description = "Tools for working with Chebyshev expansion"
 readme = "README.md"
 requires-python = ">=3.8"
-version = "1.13.0"
+version = "1.14.0"
 authors = [
     { name = "Ian Bell", email = "ian.bell@nist.gov" },
 ]
