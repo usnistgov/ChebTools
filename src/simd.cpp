@@ -10,6 +10,8 @@
 #include <immintrin.h>
 #if defined(_MSC_VER)
 #include <intrin.h>
+#else
+#include <cpuid.h>
 #endif
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #define CHEBTOOLS_ARM64
@@ -179,29 +181,47 @@ CHEBTOOLS_INLINE static bool all(Mask a) { return a.m; }
 #endif
 
 #if defined(CHEBTOOLS_X86_64)
+// The CPU is asked directly, and not with __builtin_cpu_supports: that can use the libgcc of the system, and an old one
+// does not know about FMA and AVX-512
+struct CpuidResult { unsigned int eax, ebx, ecx, edx; };
+
 #if defined(_MSC_VER)
+CpuidResult cpuid(int leaf) {
+    int r[4];
+    __cpuidex(r, leaf, 0);
+    return { static_cast<unsigned int>(r[0]), static_cast<unsigned int>(r[1]), static_cast<unsigned int>(r[2]), static_cast<unsigned int>(r[3]) };
+}
 CHEBTOOLS_TARGET_XSAVE unsigned long long read_xcr0() { return _xgetbv(0); }
+#else
+CpuidResult cpuid(int leaf) {
+    CpuidResult r;
+    __cpuid_count(leaf, 0, r.eax, r.ebx, r.ecx, r.edx);
+    return r;
+}
+unsigned long long read_xcr0() {
+    unsigned int eax, edx;
+    __asm__ __volatile__("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+    return (static_cast<unsigned long long>(edx) << 32) | eax;
+}
 #endif
+
 /// The level that the CPU and the operating system support
 Level detect_level() {
-#if defined(_MSC_VER)
-    int info[4];
-    __cpuid(info, 0);
-    if (info[0] < 7) { return Level::baseline; }
-    __cpuid(info, 1);
-    const bool fma = (info[2] & (1 << 12)) != 0, osxsave = (info[2] & (1 << 27)) != 0;
-    if (!fma || !osxsave) { return Level::baseline; }
+    if (cpuid(0).eax < 7) { return Level::baseline; }
+    const auto leaf1 = cpuid(1), leaf7 = cpuid(7);
+    const bool fma = (leaf1.ecx >> 12) & 1, osxsave = (leaf1.ecx >> 27) & 1, avx = (leaf1.ecx >> 28) & 1;
+    const bool avx2 = (leaf7.ebx >> 5) & 1, avx512f = (leaf7.ebx >> 16) & 1;
+    if (!osxsave) { return Level::baseline; }
     // The registers that the operating system saves: 0x6 for AVX, and 0xE0 in addition for AVX-512
     const auto saved = read_xcr0();
-    __cpuidex(info, 7, 0);
-    const bool has_avx2 = (info[1] & (1 << 5)) != 0 && (saved & 0x6) == 0x6;
-    const bool has_avx512 = (info[1] & (1 << 16)) != 0 && (saved & 0xE6) == 0xE6;
+    if (!(avx && avx2 && fma) || (saved & 0x6) != 0x6) { return Level::baseline; }
+#if defined(__APPLE__)
+    // macOS enables the registers for AVX-512 when they are first used
+    const bool saves_avx512 = true;
 #else
-    __builtin_cpu_init();
-    const bool has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-    const bool has_avx512 = __builtin_cpu_supports("avx512f");
+    const bool saves_avx512 = (saved & 0xE0) == 0xE0;
 #endif
-    return !has_avx2 ? Level::baseline : (has_avx512 ? Level::avx512 : Level::avx2);
+    return (avx512f && saves_avx512) ? Level::avx512 : Level::avx2;
 }
 #else
 Level detect_level() { return Level::baseline; }

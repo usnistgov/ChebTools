@@ -1,4 +1,6 @@
 import math
+import pathlib
+import platform
 
 import numpy as np
 import pytest
@@ -23,6 +25,16 @@ def test_levels():
     assert CT.simd_best_level() in ("baseline", "avx2", "avx512")
     with pytest.raises(ValueError):
         CT.simd_set_level("unknown")
+
+
+@pytest.mark.skipif(platform.system() != "Linux" or platform.machine() != "x86_64", reason="only for Linux on x86_64")
+def test_best_level_is_what_the_cpu_supports():
+    lines = pathlib.Path("/proc/cpuinfo").read_text().splitlines()
+    flags = next(line for line in lines if line.startswith("flags")).split()
+    expected = "baseline"
+    if {"avx2", "fma"} <= set(flags):
+        expected = "avx512" if "avx512f" in flags else "avx2"
+    assert CT.simd_best_level() == expected
 
 
 def test_expansion(level):
