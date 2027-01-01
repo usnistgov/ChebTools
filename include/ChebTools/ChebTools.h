@@ -676,17 +676,11 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
         }
 
         /**
-        * Get the value of the independent variable at the extrema for which dy/dx = 0
+        * Get the value of the independent variable at the extrema for which dy/dx = 0, in increasing order
+        *
+        * An extremum at the edge shared by two expansions is listed once
         */
-        auto get_extrema() const {
-            std::vector<double> x;
-            for (auto& ex : m_exps) {
-                for (auto rt : bernstein::real_roots_with_fallback(ex.deriv(1))) {
-                    x.push_back(rt);
-                }
-            }
-            return x;
-        }
+        std::vector<double> get_extrema() const;
 
         /**
          * \brief Obtain the value from the expansion

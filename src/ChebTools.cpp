@@ -864,6 +864,55 @@ namespace ChebTools {
         return ((m_xmax - m_xmin)*z.array() + (m_xmax + m_xmin))/2;
     }
 
+    std::vector<double> ChebyshevCollection::get_extrema() const {
+        // The derivative of an expansion, and a bound for its rounding error: the error of each coefficient of the
+        // expansion is relative to the largest one, and is multiplied by up to k^2 in the derivative
+        struct Derivative {
+            ChebyshevExpansion d;
+            double noise;
+            Derivative(const ChebyshevExpansion& ex) : d(ex.deriv(1)) {
+                const double n = static_cast<double>(ex.coef().size() - 1);
+                noise = std::numeric_limits<double>::epsilon()*ex.coef().cwiseAbs().maxCoeff()*n*(n + 1)*(2*n + 1)/6*2/(ex.xmax() - ex.xmin());
+            }
+        };
+
+        std::vector<double> extrema;
+        std::optional<Derivative> left;
+        for (const auto& ex : m_exps) {
+            Derivative right(ex);
+            auto roots = bernstein::real_roots_with_fallback(right.d);
+            const double edge = ex.xmin();
+
+            // By rounding, a root at the shared edge can be outside of both expansions, or inside of both. So compare the
+            // derivatives at a small distance on both sides, which increases until both are larger than their rounding errors
+            if (left && std::abs(left->d.xmax() - edge) <= 1e-14*(ex.xmax() - left->d.xmin())) {
+                const double width = std::min(left->d.xmax() - left->d.xmin(), ex.xmax() - edge);
+                for (double distance = 1e-8*width; distance < 1e-2*width; distance *= 10) {
+                    const double dleft = left->d.y(edge - distance), dright = right.d.y(edge + distance);
+                    if (!(std::abs(dleft) > left->noise && std::abs(dright) > right.noise)) { continue; }
+
+                    // All roots within this distance are the same one
+                    const auto first = std::find_if(extrema.begin(), extrema.end(), [&](double x) { return x >= edge - distance; });
+                    const auto last = std::find_if(roots.begin(), roots.end(), [&](double x) { return x > edge + distance; });
+                    const bool found = first != extrema.end() || last != roots.begin();
+                    // If the derivative does not go to zero at the edge, there is a corner, and not a root that was missed
+                    const bool to_zero = std::abs(left->d.y(edge)) < 0.5*std::abs(dleft) && std::abs(right.d.y(edge)) < 0.5*std::abs(dright);
+                    const bool missed = !found && to_zero && (dleft > 0) != (dright > 0);
+                    if (found || missed) {
+                        const double x = (first != extrema.end()) ? extrema.back() : (found ? roots.front() : edge);
+                        extrema.erase(first, extrema.end());
+                        roots.erase(roots.begin(), last);
+                        extrema.push_back(x);
+                    }
+                    break;
+                }
+            }
+            extrema.insert(extrema.end(), roots.begin(), roots.end());
+            left = right;
+        }
+        return extrema;
+    }
+
     vectype ChebyshevCollection::operator()(const vectype& x) const {
         for (Eigen::Index j = 0; j < x.size(); ++j) { check_in_range(x[j]); }
         return y_unsafe(x);
