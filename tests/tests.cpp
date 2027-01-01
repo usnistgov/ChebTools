@@ -722,6 +722,42 @@ TEST_CASE("root finding corner cases", "[roots]") {
 }
 
 
+TEST_CASE("Vectorized Clenshaw for low-degree expansions", "[Clenshaw]") {
+    const std::vector<double> c{ 1.0, 2.0, -0.5, 0.25 };
+    Eigen::VectorXd x(5); x << -1, -0.3, 0, 0.7, 1;
+    // T_0(x), T_1(x), T_2(x), T_3(x), written out
+    const Eigen::ArrayXd xa = x.array();
+    const std::vector<Eigen::ArrayXd> T{ Eigen::ArrayXd::Ones(5), xa, 2*xa.square() - 1, 4*xa.cube() - 3*xa };
+    Eigen::ArrayXd expected = Eigen::ArrayXd::Zero(5);
+    for (std::size_t degree = 0; degree < c.size(); ++degree) {
+        expected += c[degree]*T[degree];
+        ChebTools::ChebyshevExpansion ce(std::vector<double>(c.begin(), c.begin() + degree + 1), -1, 1);
+        Eigen::VectorXd y = ce.y_Clenshaw_xscaled(x);
+        CAPTURE(degree);
+        REQUIRE(y.size() == x.size());
+        CHECK((y.array() - expected).abs().maxCoeff() < 1e-14);
+    }
+}
+
+TEST_CASE("Roots of linear expansions with real_roots2", "[roots]") {
+    SECTION("one expansion") {
+        // y = 1 + 2*xscaled is zero at xscaled = -0.5, which is x = 2.5 in [2, 4]
+        ChebTools::ChebyshevExpansion ce(std::vector<double>{ 1, 2 }, 2, 4);
+        auto roots = ce.real_roots2(true);
+        REQUIRE(roots.size() == 1);
+        CHECK(roots[0] == Approx(2.5));
+    }
+    SECTION("collection") {
+        auto f = [](double x) { return 3*x - 1; };
+        ChebTools::ChebyshevCollection coll({
+            ChebTools::ChebyshevExpansion::factory(1, f, 0, 1),
+            ChebTools::ChebyshevExpansion::factory(1, f, 1, 2) });
+        auto solns = coll.solve_for_x(f(1.3));
+        REQUIRE(solns.size() == 1);
+        CHECK(solns[0] == Approx(1.3));
+    }
+}
+
 //some corner cases if someone wanted to try and initialize a linear ChebyshevExpansion
 TEST_CASE("corner cases with linear ChebyshevExpansion",""){
   double error;
