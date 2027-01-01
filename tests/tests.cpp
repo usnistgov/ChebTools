@@ -1299,3 +1299,62 @@ TEST_CASE("Inverse of a monotonic collection", "[simd]") {
     ChebyshevCollection sine(ChebyshevExpansion::dyadic_splitting<std::vector<ChebyshevExpansion>>(12, [](double x) { return sin(x); }, 0, 8, 3, 1e-13, 8));
     CHECK_THROWS_AS(sine.make_inverse(12, 0.5, 7, 3, 1e-13, 10, true), std::invalid_argument);
 }
+
+TEST_CASE("Extrema at the edge between two expansions", "[extrema]") {
+    using namespace ChebTools;
+    using Container = std::vector<ChebyshevExpansion>;
+    // Fits of f in [m-0.5, m] and [m+gap, m+0.5]
+    auto two_pieces = [](const std::function<double(double)>& f, double m, double gap = 0) {
+        return ChebyshevCollection(Container{ ChebyshevExpansion::factory(14, f, m - 0.5, m), ChebyshevExpansion::factory(14, f, m + gap, m + 0.5) });
+    };
+    SECTION("one extremum, at many places") {
+        int wrong = 0, misplaced = 0;
+        for (int i = 0; i < 1000; ++i) {
+            const double m = 3*sin(1.0 + 7*i), k = 1 + 3*std::abs(cos(5.0*i)), sign = (i % 2 == 0) ? 1 : -1;
+            auto extrema = two_pieces([=](double x) { return sign*cos(k*(x - m)) + 2; }, m).get_extrema();
+            // For large k there are other extrema, which are far from the edge
+            auto N = std::count_if(extrema.begin(), extrema.end(), [m](double x) { return std::abs(x - m) < 1e-3; });
+            wrong += (N != 1);
+            for (auto x : extrema) { misplaced += (std::abs(x - m) < 1e-3 && std::abs(x - m) > 1e-10); }
+            CHECK(std::is_sorted(extrema.begin(), extrema.end()));
+        }
+        CHECK(wrong == 0);
+        CHECK(misplaced == 0);
+    }
+    SECTION("cos(x) over two periods") {
+        const double PI = EIGEN_PI;
+        ChebyshevCollection coll(ChebyshevExpansion::dyadic_splitting<Container>(18, [](double x) { return cos(x); }, -PI*2.0, PI*2.0, 3, 1e-12, 8));
+        auto extrema = coll.get_extrema();
+        for (double x : { -PI, 0.0, PI }) {
+            CAPTURE(x);
+            CHECK(std::count_if(extrema.begin(), extrema.end(), [x](double e) { return std::abs(e - x) < 1e-7; }) == 1);
+        }
+    }
+    SECTION("very flat extremum") {
+        for (double m : { 0.1, 0.7, 1.3, -2.1 }) {
+            CAPTURE(m);
+            auto extrema = two_pieces([m](double x) { return std::pow(x - m, 4); }, m).get_extrema();
+            REQUIRE(extrema.size() == 1);
+            CHECK(std::abs(extrema[0] - m) < 1e-3);
+        }
+    }
+    SECTION("extrema close to the edge are kept") {
+        for (double d : { -1e-3, 1e-3 }) {
+            auto extrema = two_pieces([d](double x) { return cos(x - 0.3 - d); }, 0.3).get_extrema();
+            REQUIRE(extrema.size() == 1);
+            CHECK(std::abs(extrema[0] - 0.3 - d) < 1e-10);
+        }
+    }
+    SECTION("no extremum") {
+        // Monotonic, a corner where the derivative is not zero, and a gap between the expansions
+        CHECK(two_pieces([](double x) { return exp(x); }, 0.3).get_extrema().empty());
+        ChebyshevCollection corner(Container{ ChebyshevExpansion::factory(4, [](double x) { return -x; }, -1, 0), ChebyshevExpansion::factory(4, [](double x) { return x; }, 0, 1) });
+        CHECK(corner.get_extrema().empty());
+        CHECK(two_pieces([](double x) { return cos(x - 0.35); }, 0.3, 0.1).get_extrema().empty());
+    }
+    SECTION("stationary point that is not an extremum is listed at most once") {
+        for (double m : { 0.1, 0.7, 1.3 }) {
+            CHECK(two_pieces([m](double x) { return std::pow(x - m, 3); }, m).get_extrema().size() <= 1);
+        }
+    }
+}
