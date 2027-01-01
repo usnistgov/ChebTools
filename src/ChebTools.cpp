@@ -518,6 +518,7 @@ namespace ChebTools {
     double ChebyshevExpansion::y_Clenshaw_xscaled(const double xscaled) const {
         // See https://en.wikipedia.org/wiki/Clenshaw_algorithm#Special_case_for_Chebyshev_series
         std::size_t Norder = m_c.size() - 1;
+        if (Norder == 0) { return m_c[0]; }
         double u_k = 0, u_kp1 = m_c[Norder], u_kp2 = 0;
         int k = 0;
         for (k = static_cast<int>(Norder) - 1; k >= 1; --k) {

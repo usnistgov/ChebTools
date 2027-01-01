@@ -722,7 +722,7 @@ TEST_CASE("root finding corner cases", "[roots]") {
 }
 
 
-TEST_CASE("Vectorized Clenshaw for low-degree expansions", "[Clenshaw]") {
+TEST_CASE("Clenshaw for low-degree expansions", "[Clenshaw]") {
     const std::vector<double> c{ 1.0, 2.0, -0.5, 0.25 };
     Eigen::VectorXd x(5); x << -1, -0.3, 0, 0.7, 1;
     // T_0(x), T_1(x), T_2(x), T_3(x), written out
@@ -736,6 +736,19 @@ TEST_CASE("Vectorized Clenshaw for low-degree expansions", "[Clenshaw]") {
         CAPTURE(degree);
         REQUIRE(y.size() == x.size());
         CHECK((y.array() - expected).abs().maxCoeff() < 1e-14);
+        for (Eigen::Index i = 0; i < x.size(); ++i) {
+            CAPTURE(x[i]);
+            CHECK(std::abs(ce.y_Clenshaw_xscaled(x[i]) - expected[i]) < 1e-14);
+        }
+    }
+}
+
+TEST_CASE("Derivative of a linear expansion is constant", "[Clenshaw]") {
+    auto ce = ChebTools::ChebyshevExpansion::factory(1, [](double x) { return 1 + 2*x; }, 0, 4);
+    auto deriv = ce.deriv(1);
+    for (double x : { 0.0, 0.5, 2.0, 4.0 }) {
+        CAPTURE(x);
+        CHECK(deriv.y(x) == Approx(2.0));
     }
 }
 
