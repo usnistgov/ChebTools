@@ -7,10 +7,13 @@
 #include <optional>
 #include <sstream>
 #include <iomanip>
+#include <algorithm>
 #include <iostream>
+#include <utility>
 
 #include "ChebTools/roots.h"
 #include "ChebTools/bernstein.h"
+#include "ChebTools/simd.h"
 
 namespace ChebTools{
 
@@ -401,6 +404,19 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
         double monotonic_solvex(double yval) const;
 
         /**
+        * @brief Calculate the values of x in [xmin, xmax] for which the expansion value is equal to the given values
+        *
+        * This is much faster than one call for each value
+        *
+        * Throws std::invalid_argument if any value is outside the range of the expansion
+        *
+        Warning: the monotonicity of the expansion is assumed, but not checked
+        *
+        * @param yvals Given values for which the values of x are to be obtained
+        */
+        vectype monotonic_solvex(const vectype &yvals) const;
+
+        /**
         * @brief Subdivide the original interval into a set of subintervals that are linearly spaced
         * @note A vector of ChebyshevExpansions are returned
         * @param Nintervals The number of intervals
@@ -508,13 +524,23 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
             const int M, const double tol, const int max_refine_passes = 8, 
             const std::optional<std::function<void(int, const Container&)>>& callback = std::nullopt) -> Container
         {
+            auto fit = [&](double a, double b) { return ChebyshevExpansion::factory(N, func, a, b); };
+            return dyadic_splitting_fit<Container>(fit, xmin, xmax, M, tol, max_refine_passes, callback);
+        }
+
+        /// The same as dyadic_splitting, but fit(a, b) is a callable that returns the expansion of the function in [a, b]
+        template<typename Container = std::vector<ChebyshevExpansion>, typename Fit>
+        static auto dyadic_splitting_fit(const Fit& fit, const double xmin, const double xmax,
+            const int M, const double tol, const int max_refine_passes = 8,
+            const std::optional<std::function<void(int, const Container&)>>& callback = std::nullopt) -> Container
+        {
             
             // Convenience function to get the M-element norm
             auto get_err = [M](const ChebyshevExpansion& ce) { return ce.coef().tail(M).norm() / ce.coef().head(M).norm(); };
             
             // Start off with the full domain from xmin to xmax
             Container expansions;
-            expansions.emplace_back(ChebyshevExpansion::factory(N, func, xmin, xmax));
+            expansions.emplace_back(fit(xmin, xmax));
 
             // Now enter into refinement passes
             for (int refine_pass = 0; refine_pass < max_refine_passes; ++refine_pass) {
@@ -526,8 +552,8 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
                     if (err > tol) {
                         // Splitting is required, do a dyadic split
                         auto xmid = (expan.xmin() + expan.xmax()) / 2;
-                        auto newleft = ChebyshevExpansion::factory(N, func, expan.xmin(), xmid);
-                        auto newright = ChebyshevExpansion::factory(N, func, xmid, expan.xmax());
+                        auto newleft = fit(expan.xmin(), xmid);
+                        auto newright = fit(xmid, expan.xmax());
                         using ArrayType = decltype(newleft.coef());
 
                         // Function to check if any coefficients are invalid (evidence of a bad function value)
@@ -680,6 +706,12 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
          * Throws if input value is outside the range of the collection
          */
         auto operator ()(double x) const{
+            check_in_range(x);
+            return y_unsafe(x);
+        };
+
+        /// Throws if the value of x is outside the (slightly expanded) range of the collection
+        void check_in_range(double x) const{
             auto xmin = m_exps[0].xmin(), xmax = m_exps.back().xmax();
             auto my_to_string = [](const double double_value, int digits = 20){
                 std::ostringstream oss;
@@ -687,15 +719,27 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
                 return oss.str();
             };
             const double tol = std::numeric_limits<double>::epsilon()*100*(xmax-xmin);
-            double xmin_fuzzed = xmin*(1-tol), xmax_fuzzed = xmax*(1+tol);
+            double xmin_fuzzed = xmin - tol, xmax_fuzzed = xmax + tol;
             if (x < xmin_fuzzed){
                 throw std::invalid_argument("Provided value of " + my_to_string(x) + " is less than fuzzed xmin of "+ my_to_string(xmin_fuzzed));
             }
             if (x > xmax_fuzzed){
                 throw std::invalid_argument("Provided value of " + my_to_string(x) + " is greater than fuzzed xmax of "+ my_to_string(xmax_fuzzed));
             }
-            return y_unsafe(x);
         };
+
+        /**
+         * \brief Obtain the values from the expansions for many points, in any order
+         * This is much faster than one call for each point
+         * No errors if an input value is outside the range of the collection, *WATCH OUT*
+         */
+        vectype y_unsafe(const vectype& x) const;
+
+        /**
+         * \brief Obtain the values from the expansions for many points, in any order
+         * Throws if any input value is outside the range of the collection
+         */
+        vectype operator()(const vectype& x) const;
 
         // Search for desired expansion, but first check the given hinted index
         // to short circuit the interval bisection if possible
@@ -779,7 +823,6 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
                 std::swap(yxmin, yxmax);
                 std::swap(xmin_, xmax_);
             }
-            std::size_t counter = 0;
 
             // These are the values of y at the Chebyshev-Lobatto nodes for the inverse function
             // in the first pass
@@ -788,56 +831,72 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
             // so it is not adequate to check direct float equality
             auto ytol = 2.2e-14*(ynodes.maxCoeff() - ynodes.minCoeff());
 
+            auto ranges_overlap = [](double x1, double x2, double y1, double y2) { return x1 <= y2 && y1 <= x2; };
+
+            // Add a solution from the given expansion, unless it is at the edge shared with the previous expansion, and
+            // was found there too. It is only one solution
+            auto add_solution = [](std::vector<double>& xsolns, const ChebyshevExpansion& ex, double x) {
+                const double edge_tol = 1e-12*(ex.xmax() - ex.xmin());
+                const bool repeated = !xsolns.empty() && std::abs(x - ex.xmin()) <= edge_tol && std::abs(x - xsolns.back()) <= edge_tol;
+                if (!repeated) { xsolns.push_back(x); }
+            };
+
+            // Solve for values of x given this value of y, without the assumption that y(x) is monotonic
             auto get_xsolns = [&](double y) {
                 std::vector<double> xsolns;
-                auto ranges_overlap = [](double x1, double x2, double y1, double y2) { return x1 <= y2 && y1 <= x2; };
-
-                // If a value of y precisely matches a value at the node, return the value of x at the node
-                // This is important if the value of y is an extremum of y(x)
-                if (std::abs(y - ynodes[0]) < ytol && assume_monotonic) { xsolns = { xmax_ }; }
-                else if (std::abs(y - ynodes[ynodes.size() - 1]) < ytol && assume_monotonic) { xsolns = { xmin_ }; }
-                else {
-                    // Solve for values of x given this value of y
-                    for (std::size_t i = 0; i < m_exps.size(); ++i) {
-                        const auto& ex = m_exps[i];
-                        if (assume_monotonic) {
-                            auto yvals = ex.get_node_function_values();
-                            auto ymin = yvals(0), ymax = yvals(yvals.size() - 1);
-                            if (ymin > ymax) {
-                                std::swap(ymin, ymax);
-                            }
-                            if (y >= ymin && y <= ymax) {
-                                xsolns.emplace_back(ex.monotonic_solvex(y));
-                            }
-                        }
-                        else {
-                            if (ranges_overlap(ex.xmin(), ex.xmax(), xmin, xmax)) {
-                                // A solution at the edge shared with the previous expansion can be found in both of them,
-                                // but it is only one solution
-                                const double edge_tol = 1e-12*(ex.xmax() - ex.xmin());
-                                for (auto& rt : real_roots_piece(i, y)) {
-                                    const bool repeated = !xsolns.empty() && std::abs(rt - ex.xmin()) <= edge_tol && std::abs(rt - xsolns.back()) <= edge_tol;
-                                    if (!repeated) { xsolns.emplace_back(rt); }
-                                }
-                                bool no_solns = xsolns.empty();
-                                if (no_solns){
-                                    if (std::abs(y - ynodes[0]) < ytol) { xsolns.push_back(xmax_); }
-                                    if (std::abs(y - ynodes[ynodes.size() - 1]) < ytol) { xsolns.push_back(xmin_); }
-                                }
-                            }
-                        }
+                for (std::size_t i = 0; i < m_exps.size(); ++i) {
+                    const auto& ex = m_exps[i];
+                    if (ranges_overlap(ex.xmin(), ex.xmax(), xmin, xmax)) {
+                        for (auto& rt : real_roots_piece(i, y)) { add_solution(xsolns, ex, rt); }
                     }
+                }
+                // Only after all the expansions, because any of them can have the solution
+                if (xsolns.empty()){
+                    if (std::abs(y - ynodes[0]) < ytol) { xsolns.push_back(xmax_); }
+                    if (std::abs(y - ynodes[ynodes.size() - 1]) < ytol) { xsolns.push_back(xmin_); }
                 }
                 return xsolns;
             };
 
-            auto f = [&](double y) {
-                
-                auto xsolns = get_xsolns(y);
+            // The range of y in each expansion, if it is monotonic
+            std::vector<std::pair<double, double>> yranges;
+            if (assume_monotonic) {
+                for (const auto& ex : m_exps) {
+                    auto yvals = ex.get_node_function_values();
+                    yranges.push_back(std::minmax({ yvals[0], yvals[yvals.size() - 1] }));
+                }
+            }
+            // Solve for values of x for many values of y, for which all solutions in the same expansion are found together
+            auto get_xsolns_monotonic = [&](const Eigen::VectorXd& y) {
+                std::vector<std::vector<double>> xsolns(y.size());
+                std::vector<Eigen::Index> todo;
+                for (Eigen::Index k = 0; k < y.size(); ++k) {
+                    // If a value of y precisely matches a value at the node, return the value of x at the node
+                    // This is important if the value of y is an extremum of y(x)
+                    if (std::abs(y[k] - ynodes[0]) < ytol) { xsolns[k] = { xmax_ }; }
+                    else if (std::abs(y[k] - ynodes[ynodes.size() - 1]) < ytol) { xsolns[k] = { xmin_ }; }
+                    else { todo.push_back(k); }
+                }
+                for (std::size_t i = 0; i < m_exps.size(); ++i) {
+                    const auto& ex = m_exps[i];
+                    if (!ranges_overlap(ex.xmin(), ex.xmax(), xmin, xmax)) { continue; }
+                    std::vector<Eigen::Index> here;
+                    for (auto k : todo) {
+                        if (y[k] >= yranges[i].first && y[k] <= yranges[i].second) { here.push_back(k); }
+                    }
+                    if (here.empty()) { continue; }
+                    Eigen::VectorXd yhere(here.size());
+                    for (std::size_t j = 0; j < here.size(); ++j) { yhere[j] = y[here[j]]; }
+                    const Eigen::VectorXd x = ex.monotonic_solvex(yhere);
+                    for (std::size_t j = 0; j < here.size(); ++j) { add_solution(xsolns[here[j]], ex, x[j]); }
+                }
+                return xsolns;
+            };
+
+            // Get the only solution in [xmin, xmax]
+            auto get_good_soln = [&](double y, const std::vector<double>& xsolns) {
                 auto xtol = 1e-14*(xmax - xmin);
-                
-                counter++;
-                decltype(xsolns) good_solns;
+                std::vector<double> good_solns;
                 for (auto & xsoln : xsolns) {
                     if (xsoln >= xmin-xtol && xsoln <= xmax+xtol) {
                         good_solns.push_back(xsoln);
@@ -857,7 +916,21 @@ const Eigen::MatrixXd & get_Lmatrix(std::size_t N);
                     throw std::invalid_argument("Multiple solutions (is not one-to-one) for y: " + std::to_string(y) + "; " + std::to_string(Ngood_solns) + " solutions found");
                 }
             };
-            auto exps = ChebyshevExpansion::dyadic_splitting<Container>(N, f, yxmin, yxmax, Mnorm, tol, max_refine_passes);
+
+            // Fit x(y) for y in [ymin, ymax]
+            auto fit = [&](double ymin, double ymax) {
+                const Eigen::VectorXd y = ((ymax - ymin)*ChebTools::get_CLnodes(N).array() + (ymax + ymin))/2.0;
+                Eigen::VectorXd x(y.size());
+                if (assume_monotonic) {
+                    const auto xsolns = get_xsolns_monotonic(y);
+                    for (Eigen::Index k = 0; k < y.size(); ++k) { x[k] = get_good_soln(y[k], xsolns[k]); }
+                }
+                else {
+                    for (Eigen::Index k = 0; k < y.size(); ++k) { x[k] = get_good_soln(y[k], get_xsolns(y[k])); }
+                }
+                return ChebyshevExpansion::factoryf(N, x, ymin, ymax);
+            };
+            auto exps = ChebyshevExpansion::dyadic_splitting_fit<Container>(fit, yxmin, yxmax, Mnorm, tol, max_refine_passes);
             return ChebyshevCollection(exps);
         }
     };

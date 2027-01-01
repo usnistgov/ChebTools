@@ -534,10 +534,9 @@ namespace ChebTools {
     * @param x A vectype of values in the domain [xmin,xmax]
     */
     vectype ChebyshevExpansion::y(const vectype &x) const {
-        // Scale x linearly into the domain [-1, 1]
-        const vectype xscaled = (2 * x.array() - (m_xmax + m_xmin)) / (m_xmax - m_xmin);
-        // Then call the function that takes the scaled x values
-        return y_recurrence_xscaled(xscaled);
+        vectype y(x.size());
+        simd::evaluate(m_c.data(), static_cast<int>(m_c.size()) - 1, m_xmin, m_xmax, x.data(), y.data(), x.size());
+        return y;
     }
     /**
     * @brief Do a vectorized evaluation of the Chebyshev expansion with the input scaled in the domain [-1,1]
@@ -568,17 +567,9 @@ namespace ChebTools {
         return A*m_c;
     }
     vectype ChebyshevExpansion::y_Clenshaw_xscaled(const vectype &xscaled) const {
-        const std::size_t Norder = m_c.size() - 1;
-        if (Norder == 0) { return vectype::Constant(xscaled.size(), m_c[0]); }
-        vectype u_k(xscaled.size()), u_kp1(xscaled.size()), u_kp2(xscaled.size());
-        u_kp1.fill(m_c[Norder]); u_kp2.fill(0);
-        for (int k = static_cast<int>(Norder) - 1; k >= 1; --k) {
-            u_k = 2 * xscaled.array()*u_kp1.array() - u_kp2.array() + m_c(k);
-            // Shift the values by swapping buffers; the old u_kp2 is overwritten in the next step
-            u_kp2.swap(u_kp1); u_kp1.swap(u_k);
-        }
-        // For degree 1 the loop does not run, and u_kp1 and u_kp2 still have their initial values
-        return xscaled.array()*u_kp1.array() - u_kp2.array() + m_c(0);
+        vectype y(xscaled.size());
+        simd::evaluate(m_c.data(), static_cast<int>(m_c.size()) - 1, -1, 1, xscaled.data(), y.data(), xscaled.size());
+        return y;
     }
 
     Eigen::MatrixXd ChebyshevExpansion::companion_matrix(const Eigen::VectorXd &coeffs) const {
@@ -825,6 +816,117 @@ namespace ChebTools {
         Eigen::Index i = (increasing) ? get_increasingleftofval(ynodes, y, N) : get_decreasingleftofval(ynodes, y, N);
         auto xscaled = secant(nodes(i), ynodes(i)-y, nodes(i + 1), ynodes(i + 1)-y);
         return unscale_x(xscaled);
+    }
+
+    vectype ChebyshevExpansion::monotonic_solvex(const vectype &yvals) const {
+        const int N = static_cast<int>(m_c.size()) - 1;
+        if (N < 1) {
+            throw std::invalid_argument("A constant expansion cannot be inverted");
+        }
+        // The nodes go from 1 to -1
+        const vectype ynodes = get_node_function_values(), nodes = get_nodes_n11();
+        const double ymin = std::min(ynodes[0], ynodes[N]), ymax = std::max(ynodes[0], ynodes[N]);
+        const double ytol = 1e-14*(ymax - ymin);
+        const bool increasing = ynodes[N] > ynodes[0];  // with the index of the node, not with x
+
+        // Bracket each solution by two nodes, and interpolate linearly between them for the initial guess
+        const Eigen::Index M = yvals.size();
+        vectype zneg(M), zpos(M), z(M);
+        for (Eigen::Index j = 0; j < M; ++j) {
+            const double y = yvals[j];
+            // Check if the input is equal to (to within numerical precision) the value at an end
+            const bool first = std::abs(y - ynodes[0]) < ytol, last = std::abs(y - ynodes[N]) < ytol;
+            if (first || last) {
+                zneg[j] = zpos[j] = z[j] = first ? 1.0 : -1.0;
+                continue;
+            }
+            if (!(y >= ymin && y <= ymax)) {
+                throw std::invalid_argument("Argument is outside the range of the expansion");
+            }
+            // Bisection for the nodes iL and iL+1
+            int iL = 0, iR = N;
+            while (iR - iL > 1) {
+                const int iM = (iL + iR)/2;
+                if ((ynodes[iM] <= y) == increasing) { iL = iM; } else { iR = iM; }
+            }
+            const double yL = ynodes[iL], yR = ynodes[iR];
+            zneg[j] = increasing ? nodes[iL] : nodes[iR];
+            zpos[j] = increasing ? nodes[iR] : nodes[iL];
+            z[j] = (yL != yR) ? nodes[iL] + (nodes[iR] - nodes[iL])*((y - yL)/(yR - yL)) : nodes[iL];
+        }
+
+        // Coefficients of the derivative with respect to the scaled variable
+        vectype dc = vectype::Zero(N + 2);
+        for (int k = N; k >= 1; --k) { dc[k - 1] = dc[k + 1] + 2*k*m_c[k]; }
+        dc[0] *= 0.5;
+
+        simd::solve(m_c.data(), dc.data(), N, yvals.data(), zneg.data(), zpos.data(), z.data(), M);
+        return ((m_xmax - m_xmin)*z.array() + (m_xmax + m_xmin))/2;
+    }
+
+    vectype ChebyshevCollection::operator()(const vectype& x) const {
+        for (Eigen::Index j = 0; j < x.size(); ++j) { check_in_range(x[j]); }
+        return y_unsafe(x);
+    }
+
+    vectype ChebyshevCollection::y_unsafe(const vectype& x) const {
+        const Eigen::Index M = x.size();
+        const int Nexps = static_cast<int>(m_exps.size());
+        vectype y(M);
+        auto evaluate = [this](int i, const double* px, double* py, Eigen::Index n) {
+            const auto& ex = m_exps[i];
+            simd::evaluate(ex.coef().data(), static_cast<int>(ex.coef().size()) - 1, ex.xmin(), ex.xmax(), px, py, n);
+        };
+        if (Nexps == 1) {
+            evaluate(0, x.data(), y.data(), M);
+            return y;
+        }
+
+        // Get the index of the expansion for a point, the same as from get_index. This copy of the edges is compact,
+        // and the bisection has no branches that depend on x
+        std::vector<double> xmins(Nexps), xmaxs(Nexps);
+        for (int i = 0; i < Nexps; ++i) { xmins[i] = m_exps[i].xmin(); xmaxs[i] = m_exps[i].xmax(); }
+        auto find_index = [&](const double xj) {
+            int i = 0;
+            for (int len = Nexps - 1; len > 1;) {
+                const int half = len/2;
+                i += (xj >= xmins[i + half]) ? half : 0;
+                len -= half;
+            }
+            return i + ((xj < xmaxs[i]) ? 0 : 1);
+        };
+
+        // Evaluate all points in the same expansion together. If the points are sorted, they already are together, and
+        // only the last point in each expansion is needed
+        bool sorted = true;
+        for (Eigen::Index j = 1; j < M && sorted; ++j) { sorted = x[j - 1] <= x[j]; }
+        if (sorted) {
+            const double* const begin = x.data();
+            for (Eigen::Index j = 0; j < M;) {
+                const int i = find_index(x[j]);
+                const Eigen::Index end = std::partition_point(begin + j + 1, begin + M, [&](double xj) { return find_index(xj) == i; }) - begin;
+                evaluate(i, begin + j, y.data() + j, end - j);
+                j = end;
+            }
+            return y;
+        }
+        std::vector<int> index(M);
+        for (Eigen::Index j = 0; j < M; ++j) { index[j] = find_index(x[j]); }
+        // Counting sort; the points in expansion i go to start[i] to start[i+1]
+        std::vector<Eigen::Index> start(Nexps + 1, 0), position(M);
+        for (auto i : index) { ++start[i + 1]; }
+        for (int i = 0; i < Nexps; ++i) { start[i + 1] += start[i]; }
+        auto next = start;
+        std::vector<double> buffer(M);
+        for (Eigen::Index j = 0; j < M; ++j) {
+            position[j] = next[index[j]]++;
+            buffer[position[j]] = x[j];
+        }
+        for (int i = 0; i < Nexps; ++i) {
+            if (start[i + 1] > start[i]) { evaluate(i, buffer.data() + start[i], buffer.data() + start[i], start[i + 1] - start[i]); }
+        }
+        for (Eigen::Index j = 0; j < M; ++j) { y[j] = buffer[position[j]]; }
+        return y;
     }
 
     std::vector<ChebyshevExpansion> ChebyshevExpansion::subdivide(std::size_t Nintervals, const std::size_t Norder) const {
