@@ -51,7 +51,7 @@ namespace ChebTools {
         std::unordered_map<int, Eigen::ArrayXd> store;
         
         Eigen::ArrayXd calc_coeffs(int n){
-            Eigen::ArrayXd c(n+1);
+            Eigen::ArrayXd c = Eigen::ArrayXd::Zero(n+1); // every other coefficient stays zero
             for (auto k = 0; k <= floor(n/2.0); ++k){
                 c[n-2*k] = pow(-1.0, k)*exp2(n-2*k-1)*static_cast<double>(n)/static_cast<double>(n-k)*binomialCoefficient(n-k, k);
             }

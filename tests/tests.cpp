@@ -822,6 +822,8 @@ TEST_CASE("monomial from Chebyshev")
     // increasing degree
     CHECK(c[6] == 32);
     CHECK(c[0] == -1);
+    // T_6 is even, so the odd coefficients are zero
+    for (auto i : { 1, 3, 5 }) { CHECK(c[i] == 0); }
 }
 
 TEST_CASE("Check monotonicity with Descartes' rule")
