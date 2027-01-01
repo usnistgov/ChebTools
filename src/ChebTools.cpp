@@ -850,7 +850,7 @@ namespace ChebTools {
     std::vector<double> ChebyshevExpansion::real_roots_intervals(const std::vector<ChebyshevExpansion> &segments, bool only_in_domain) {
         std::vector<double> roots;
         for (auto &seg : segments) {
-            const auto segroots = seg.real_roots(only_in_domain);
+            const auto segroots = only_in_domain ? bernstein::real_roots_with_fallback(seg) : seg.real_roots(only_in_domain);
             roots.insert(roots.end(), segroots.cbegin(), segroots.cend());
         }
         return roots;

@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 using Catch::Approx;
+#include <algorithm>
+#include <functional>
 #include <iostream>
 
 #include "ChebTools/ChebTools.h"
@@ -847,4 +849,278 @@ TEST_CASE("Check monotonicity with Descartes' rule")
     CHECK(ChebTools::count_sign_changes(bb, 1e-12) == 0);
 //    std::cout << bb << std::endl;
     CHECK(bb[0] == 1);
+}
+
+namespace {
+// A function with many roots and extrema, and one expansion of it on each of 26 intervals
+double wiggly(double x) { return sin(5*x) + 0.5*cos(13*x) + 0.1*x; }
+std::vector<ChebTools::ChebyshevExpansion> wiggly_pieces() {
+    std::vector<ChebTools::ChebyshevExpansion> pieces;
+    for (auto i = 0; i < 26; ++i) {
+        pieces.push_back(ChebTools::ChebyshevExpansion::factory(16, wiggly, -3 + 6*i/26.0, -3 + 6*(i + 1)/26.0));
+    }
+    return pieces;
+}
+// The expansion of prod(x - r_i) in [-1, 1], times an optional factor
+ChebTools::ChebyshevExpansion from_roots(const std::vector<double>& r, const std::function<double(double)>& factor = [](double) { return 1.0; }, int degree = 12) {
+    return ChebTools::ChebyshevExpansion::factory(degree, [&](double x) { double p = factor(x); for (auto ri : r) { p *= x - ri; } return p; }, -1, 1);
+}
+}
+
+TEST_CASE("Bernstein conversion matrix", "[bernstein]") {
+    using namespace ChebTools;
+    for (int n = 0; n <= bernstein::max_degree; ++n) {
+        CAPTURE(n);
+        const auto& M = bernstein::conversion_matrix(n);
+        REQUIRE(M.rows() == n + 1);
+        REQUIRE(M.cols() == n + 1);
+        CHECK((M.col(0).array() == 1).all());
+        // The end coefficients are T_k(-1) and T_k(1)
+        for (int k = 0; k <= n; ++k) {
+            CHECK(M(0, k) == ((k % 2 == 0) ? 1 : -1));
+            CHECK(M(n, k) == 1);
+        }
+        // Evaluation with de Casteljau's algorithm agrees with Clenshaw's
+        Eigen::VectorXd c(n + 1);
+        for (int k = 0; k <= n; ++k) { c[k] = cos(3.0*k + 1); }
+        auto data = bernstein::to_bernstein(c);
+        ChebyshevExpansion ce(c, -1, 1);
+        for (double t : { 0.0, 0.1, 0.35, 0.5, 0.82, 1.0 }) {
+            Eigen::VectorXd w = data.b;
+            for (int r = 1; r <= n; ++r) {
+                for (int j = 0; j <= n - r; ++j) { w[j] = (1 - t)*w[j] + t*w[j + 1]; }
+            }
+            CHECK(std::abs(w[0] - ce.y(2*t - 1)) <= 2*data.tol.maxCoeff());
+        }
+    }
+    CHECK_THROWS_AS(bernstein::conversion_matrix(-1), std::invalid_argument);
+    CHECK_THROWS_AS(bernstein::conversion_matrix(bernstein::max_degree + 1), std::invalid_argument);
+}
+
+TEST_CASE("Bernstein coefficients enclose the expansion", "[bernstein]") {
+    for (const auto& ce : wiggly_pieces()) {
+        auto data = ce.bernstein_coeffs();
+        CHECK(data.bmin == data.b.minCoeff());
+        CHECK(data.bmax == data.b.maxCoeff());
+        for (double x : Eigen::ArrayXd::LinSpaced(21, ce.xmin(), ce.xmax())) {
+            CHECK(ce.y(x) >= data.bmin - 1e-13);
+            CHECK(ce.y(x) <= data.bmax + 1e-13);
+        }
+        CHECK((data.tol.array() > 0).all());
+        CHECK((data.tol.array() < 1e-11).all());
+    }
+    Eigen::VectorXd c(2); c << 1, 2;
+    CHECK(ChebTools::bernstein::to_bernstein(c, 0.5).tol.minCoeff() >= 0.5);
+}
+
+TEST_CASE("Bernstein roots agree with the eigenvalues of the companion matrix", "[bernstein]") {
+    using namespace ChebTools;
+    std::size_t Nroots = 0;
+    for (const auto& ce : wiggly_pieces()) {
+        auto data = ce.bernstein_coeffs();
+        for (double y : Eigen::ArrayXd::LinSpaced(150, -1.713, 1.707)) {
+            auto eig = (ce - y).real_roots(true);
+            std::sort(eig.begin(), eig.end());
+            auto roots = bernstein::isolate_roots(ce, data, y);
+            CAPTURE(y); CAPTURE(ce.xmin());
+            REQUIRE(roots.size() == eig.size());
+            for (std::size_t i = 0; i < roots.size(); ++i) {
+                CHECK(roots[i].certified);
+                CHECK(roots[i].xlo <= roots[i].x);
+                CHECK(roots[i].x <= roots[i].xhi);
+                CHECK(std::abs(ce.unscale_x(roots[i].x) - eig[i]) < 1e-10);
+            }
+            Nroots += roots.size();
+        }
+    }
+    CHECK(Nroots > 1000);
+}
+
+TEST_CASE("Hard cases for Bernstein root isolation", "[bernstein]") {
+    SECTION("close pairs of roots are separated") {
+        for (double gap : { 1e-3, 1e-6 }) {
+            auto roots = from_roots({ 0.3, 0.3 + gap }).real_roots_bernstein();
+            CAPTURE(gap);
+            REQUIRE(roots.size() == 2);
+            CHECK(roots[0].certified);
+            CHECK(roots[1].certified);
+            CHECK(std::abs(roots[0].x - 0.3) < 1e-8);
+            CHECK(std::abs(roots[1].x - 0.3 - gap) < 1e-8);
+        }
+    }
+    SECTION("roots too close to separate are not certified") {
+        for (double gap : { 1e-9, 0.0 }) {
+            auto roots = from_roots({ 0.3, 0.3 + gap }).real_roots_bernstein();
+            CAPTURE(gap);
+            REQUIRE(roots.size() >= 1);
+            CHECK(roots.size() <= 2);
+            for (auto& root : roots) {
+                CHECK(!root.certified);
+                CHECK(std::abs(root.x - 0.3) < 1e-2);
+            }
+            CHECK(roots.front().xlo <= 0.3);
+            CHECK(roots.back().xhi >= 0.3);
+        }
+    }
+    SECTION("a minimum slightly above zero is not a root") {
+        auto ce = ChebTools::ChebyshevExpansion::factory(4, [](double x) { return (x - 0.3)*(x - 0.3) + 1e-12; }, -1, 1);
+        CHECK(ce.real_roots_bernstein().empty());
+    }
+    SECTION("simple roots at the ends of the domain") {
+        for (double end : { -1.0, 1.0 }) {
+            auto roots = from_roots({ end }, [](double x) { return exp(x); }, 16).real_roots_bernstein();
+            CAPTURE(end);
+            REQUIRE(roots.size() == 1);
+            CHECK(roots[0].x == end);
+            CHECK(roots[0].certified);
+        }
+        auto both = from_roots({ -1, 1 }).real_roots_bernstein();
+        REQUIRE(both.size() == 2);
+        CHECK(both[0].x == -1);
+        CHECK(both[1].x == 1);
+    }
+    SECTION("root at an end and another one close to it") {
+        auto roots = from_roots({ -1, -1 + 1e-5 }).real_roots_bernstein();
+        REQUIRE(roots.size() == 2);
+        CHECK(roots[0].x == -1);
+        CHECK(std::abs(roots[1].x + 1 - 1e-5) < 1e-9);
+    }
+    SECTION("root at the midpoint") {
+        auto roots = from_roots({ 0 }, [](double x) { return 2 + x; }).real_roots_bernstein();
+        REQUIRE(roots.size() == 1);
+        CHECK(roots[0].certified);
+        CHECK(std::abs(roots[0].x) < 1e-15);
+    }
+    SECTION("constants, zero and non-finite values") {
+        using V = std::vector<double>;
+        CHECK(ChebTools::ChebyshevExpansion(V{ 1 }, -1, 1).real_roots_bernstein().empty());
+        CHECK(ChebTools::ChebyshevExpansion(V{ 0 }, -1, 1).real_roots_bernstein().empty());
+        // Zero everywhere: one root that is not certified, rather than thousands of them
+        auto zero = ChebTools::ChebyshevExpansion(V{ 0, 0, 0 }, -1, 1).real_roots_bernstein();
+        REQUIRE(zero.size() == 1);
+        CHECK(!zero[0].certified);
+        CHECK(ChebTools::ChebyshevExpansion(V{ 0, std::nan(""), 1 }, -1, 1).real_roots_bernstein().empty());
+    }
+    SECTION("roots and brackets are in the units of x") {
+        auto ce = ChebTools::ChebyshevExpansion::factory(12, [](double x) { return x*x - 2; }, 1, 5);
+        auto roots = ce.real_roots_bernstein();
+        REQUIRE(roots.size() == 1);
+        CHECK(std::abs(roots[0].x - sqrt(2.0)) < 1e-14);
+        CHECK(roots[0].xlo >= 1);
+        CHECK(roots[0].xlo <= roots[0].x);
+        CHECK(roots[0].xhi >= roots[0].x);
+        CHECK(roots[0].xhi <= 5);
+    }
+    SECTION("invalid input") {
+        auto f = [](double x) { return cos(x); };
+        CHECK_THROWS_AS(ChebTools::ChebyshevExpansion::factory(33, f, 0, 9).real_roots_bernstein(), std::invalid_argument);
+        auto ce = ChebTools::ChebyshevExpansion::factory(8, f, 0, 9), other = ChebTools::ChebyshevExpansion::factory(9, f, 0, 9);
+        CHECK_THROWS_AS(ChebTools::bernstein::isolate_roots(ce, other.bernstein_coeffs()), std::invalid_argument);
+    }
+}
+
+TEST_CASE("Bernstein exclusion test", "[bernstein]") {
+    using namespace ChebTools;
+    // The fixtures of the test of Descartes' rule
+    CHECK(ChebyshevExpansion::factory(3, [](double x) { return (x - 0.5)*(x - 0.5); }, -1, 1).deriv(1).may_have_roots_bernstein());
+    CHECK(!ChebyshevExpansion::from_powxn(1, -1, 1).deriv(1).may_have_roots_bernstein());
+    // The tolerance makes signs unknown
+    ChebyshevExpansion ce(std::vector<double>{ 2, 1 }, -1, 1);
+    CHECK(!ce.may_have_roots_bernstein());
+    CHECK(ce.may_have_roots_bernstein(1.5));
+    std::size_t excluded = 0;
+    for (const auto& piece : wiggly_pieces()) {
+        auto data = piece.bernstein_coeffs();
+        for (double y : Eigen::ArrayXd::LinSpaced(50, -1.713, 1.707)) {
+            if (!bernstein::may_have_roots(data, y)) {
+                ++excluded;
+                CHECK((piece - y).real_roots(true).empty());
+            }
+        }
+    }
+    CHECK(excluded > 500);
+}
+
+TEST_CASE("Bernstein roots with fallback", "[bernstein]") {
+    using namespace ChebTools;
+    SECTION("double root") {
+        auto ce = from_roots({ 0.3, 0.3, -0.5 });
+        auto expected = ce.real_roots(true);
+        std::sort(expected.begin(), expected.end());
+        CHECK(bernstein::real_roots_with_fallback(ce) == expected);
+    }
+    SECTION("degree too high for the conversion") {
+        auto ce = ChebyshevExpansion::factory(40, [](double x) { return cos(x); }, 0, 10);
+        auto roots = bernstein::real_roots_with_fallback(ce);
+        REQUIRE(roots.size() == 3);
+        for (auto i = 0; i < 3; ++i) { CHECK(std::abs(roots[i] - EIGEN_PI*(i + 0.5)) < 1e-12); }
+    }
+    SECTION("roots at the ends of the domain are exact") {
+        auto f = [](double x) { return exp(x); };
+        auto ce = ChebyshevExpansion::factory(16, f, 0.1, 0.7);
+        for (double x : { 0.1, 0.7 }) {
+            CHECK(bernstein::real_roots_with_fallback(ce, f(x)) == std::vector<double>{ x });
+        }
+    }
+    SECTION("minimum at an end of the domain") {
+        // The eigenvalues are complex or outside of the domain
+        auto ce = ChebyshevExpansion::factory(12, [](double x) { return 1 - cos(x - 0.1); }, 0.1, 0.7);
+        auto roots = bernstein::real_roots_with_fallback(ce);
+        REQUIRE(!roots.empty());
+        CHECK(std::abs(roots[0] - 0.1) < 1e-7);
+    }
+}
+
+TEST_CASE("Piecewise root finding with Bernstein isolation", "[bernstein]") {
+    using namespace ChebTools;
+    auto pieces = wiggly_pieces();
+    ChebyshevCollection coll(pieces);
+    SECTION("solve_for_x finds every root") {
+        for (double y : Eigen::ArrayXd::LinSpaced(500, -1.713, 1.707)) {
+            std::vector<double> expected;
+            for (const auto& piece : pieces) {
+                auto r = (piece - y).real_roots(true);
+                std::sort(r.begin(), r.end());
+                expected.insert(expected.end(), r.begin(), r.end());
+            }
+            auto roots = coll.solve_for_x(y);
+            CAPTURE(y);
+            REQUIRE(roots.size() == expected.size());
+            for (std::size_t i = 0; i < roots.size(); ++i) { CHECK(std::abs(roots[i] - expected[i]) < 1e-10); }
+        }
+    }
+    SECTION("solve_for_x at the edges of the pieces") {
+        for (const auto& piece : pieces) {
+            auto err = 1e99;
+            for (auto x : coll.solve_for_x(piece.y(piece.xmax()))) { err = std::min(err, std::abs(x - piece.xmax())); }
+            CAPTURE(piece.xmax());
+            CHECK(err < 1e-13);
+        }
+    }
+    SECTION("solve_for_x after a piece was changed") {
+        auto changed = coll;
+        for (auto& ex : changed.get_exps_mutable()) { ex += 10.0; }
+        CHECK(changed.solve_for_x(0.5).empty());
+        CHECK(changed.solve_for_x(10.5).size() == coll.solve_for_x(0.5).size());
+    }
+    SECTION("pieces of high degree") {
+        ChebyshevCollection high({ ChebyshevExpansion::factory(40, [](double x) { return cos(x); }, 0, 10) });
+        CHECK(high.solve_for_x(0).size() == 3);
+    }
+    SECTION("get_extrema") {
+        auto extrema = coll.get_extrema();
+        CHECK(extrema.size() > 10);
+        for (auto x : extrema) { CHECK(std::abs(5*cos(5*x) - 6.5*sin(13*x) + 0.1) < 1e-7); }
+    }
+    SECTION("real_roots_intervals") {
+        std::vector<ChebyshevExpansion> shifted;
+        for (const auto& piece : pieces) { shifted.push_back(piece - 0.3); }
+        auto roots = ChebyshevExpansion::real_roots_intervals(shifted, true), expected = coll.solve_for_x(0.3);
+        REQUIRE(roots.size() == expected.size());
+        for (std::size_t i = 0; i < roots.size(); ++i) { CHECK(std::abs(roots[i] - expected[i]) < 1e-13); }
+        // All real roots, including those outside of the domain, still come from the eigenvalues
+        std::vector<double> all;
+        for (const auto& piece : shifted) { auto r = piece.real_roots(false); all.insert(all.end(), r.begin(), r.end()); }
+        CHECK(ChebyshevExpansion::real_roots_intervals(shifted, false) == all);
+    }
 }
