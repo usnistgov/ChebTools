@@ -153,14 +153,17 @@ void init_ChebTools(py::module &m){
         .def("get_nodes_n11", py::overload_cast<>(&ChebyshevExpansion::get_nodes_n11, py::const_), "Get the Chebyshev-Lobatto nodes in [-1,1]")
         .def("get_nodes_realworld", py::overload_cast<>(&ChebyshevExpansion::get_nodes_realworld, py::const_), "Get the Chebyshev-Lobatto nodes in [xmin, xmax]")
         .def("get_node_function_values", &ChebyshevExpansion::get_node_function_values)
-        .def("monotonic_solvex", &ChebyshevExpansion::monotonic_solvex)
+        .def("monotonic_solvex", (vectype(ChebyshevExpansion::*)(const vectype &) const) &ChebyshevExpansion::monotonic_solvex)
+        .def("monotonic_solvex", (double(ChebyshevExpansion::*)(double) const) &ChebyshevExpansion::monotonic_solvex)
         ;
 
     using Container = ChebyshevCollection::Container;
     py::class_<ChebyshevCollection>(m, "ChebyshevCollection")
         .def(py::init<const Container&>())
+        .def("__call__", [](const ChebyshevCollection& c, const vectype& x) { return c(x); }, py::is_operator())
         .def("__call__", [](const ChebyshevCollection& c, const double x) { return c(x); }, py::is_operator())
-        .def("y_unsafe", &ChebyshevCollection::y_unsafe)
+        .def("y_unsafe", [](const ChebyshevCollection& c, const vectype& x) { return c.y_unsafe(x); })
+        .def("y_unsafe", [](const ChebyshevCollection& c, const double x) { return c.y_unsafe(x); })
         .def("integrate", &ChebyshevCollection::integrate)
         .def("get_exps", &ChebyshevCollection::get_exps)
         .def("get_extrema", &ChebyshevCollection::get_extrema)
@@ -177,6 +180,14 @@ void init_ChebTools(py::module &m){
         .def("get_coef", &TaylorExtrapolator<Eigen::ArrayXd>::get_coef)
         ;
 
+    m.def("simd_best_level", []() { return simd::to_string(simd::best_level()); }, "The best instruction set that this CPU supports: baseline, avx2 or avx512");
+    m.def("simd_get_level", []() { return simd::to_string(simd::get_level()); }, "The instruction set in use for calls with many points");
+    m.def("simd_set_level", [](const std::string& name) {
+        for (auto level : { simd::Level::baseline, simd::Level::avx2, simd::Level::avx512 }) {
+            if (name == simd::to_string(level)) { simd::set_level(level); return; }
+        }
+        throw std::invalid_argument("Unknown instruction set: " + name);
+    }, "name"_a, "Change the instruction set in use, for testing");
     m.def("bernstein_root_speed_test", &bernstein_root_speed_test, "coll"_a, "yvals"_a, "N"_a);
     m.def("bernstein_conversion_matrix", [](int degree) -> Eigen::MatrixXd { return bernstein::conversion_matrix(degree); }, "degree"_a, "The matrix that converts Chebyshev coefficients to Bernstein coefficients");
     m.def("bernstein_isolate_roots", &bernstein::isolate_roots, "ce"_a, "data"_a, "y"_a = 0.0, "opts"_a = bernstein::IsolateOptions{}, "The real roots of ce - y, in coordinates scaled to [-1,1]");

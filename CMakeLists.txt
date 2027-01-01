@@ -10,7 +10,10 @@ include_directories("${CMAKE_CURRENT_SOURCE_DIR}/externals/Eigen")
 include_directories("${CMAKE_CURRENT_SOURCE_DIR}/include")
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/externals/Catch")
 
-set(SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/ChebTools.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/bernstein.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/speed_tests.cpp")
+set(SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/ChebTools.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/bernstein.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/simd.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/speed_tests.cpp")
+
+# The kernels are for speed, but nanobind optimizes for size. This option comes after that one, and so takes precedence
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/simd.cpp" PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:$<IF:$<CXX_COMPILER_ID:MSVC>,/O2,-O3>>")
 
 if (MSVC)
     list(APPEND SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/externals/Eigen/debug/msvc/eigen.natvis")

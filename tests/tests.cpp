@@ -1124,3 +1124,178 @@ TEST_CASE("Piecewise root finding with Bernstein isolation", "[bernstein]") {
         CHECK(ChebyshevExpansion::real_roots_intervals(shifted, false) == all);
     }
 }
+
+namespace {
+/// Run a function for each instruction set that this CPU supports, and restore the original one
+template<typename F> void for_each_simd_level(const F& f) {
+    using namespace ChebTools;
+    struct Restore { simd::Level level = simd::get_level(); ~Restore() { simd::set_level(level); } } restore;
+    for (int i = 0; i <= static_cast<int>(simd::best_level()); ++i) {
+        simd::set_level(static_cast<simd::Level>(i));
+        CAPTURE(simd::to_string(simd::get_level()));
+        f();
+    }
+}
+}
+
+TEST_CASE("Selection of the instruction set", "[simd]") {
+    using namespace ChebTools;
+    CHECK(simd::get_level() == simd::best_level());
+    CHECK(simd::to_string(simd::Level::baseline) == "baseline");
+    CHECK(simd::to_string(simd::Level::avx2) == "avx2");
+    CHECK(simd::to_string(simd::Level::avx512) == "avx512");
+    for_each_simd_level([] {});
+    CHECK(simd::get_level() == simd::best_level());
+    CHECK_THROWS_AS(simd::set_level(static_cast<simd::Level>(static_cast<int>(simd::best_level()) + 1)), std::invalid_argument);
+    CHECK_THROWS_AS(simd::set_level(static_cast<simd::Level>(-1)), std::invalid_argument);
+}
+
+TEST_CASE("Evaluation of an expansion at many points", "[simd]") {
+    using namespace ChebTools;
+    auto f = [](double x) { return exp(-x)*sin(3*x) + 0.3*x; };
+    for_each_simd_level([&] {
+        for (int degree : { 0, 1, 2, 3, 8, 16, 40 }) {
+            CAPTURE(degree);
+            // A degree of zero cannot be fitted
+            auto ce = (degree == 0) ? ChebyshevExpansion(std::vector<double>{ 0.7 }, -1, 3) : ChebyshevExpansion::factory(degree, f, -1, 3);
+            const double scale = ce.coef().cwiseAbs().sum();
+            // All numbers of points that are not a multiple of the number in a block
+            for (int n = 0; n <= 70; ++n) {
+                Eigen::VectorXd x = Eigen::VectorXd::LinSpaced(n, -1, 3);
+                Eigen::VectorXd y = ce.y(x), y2 = ce.y_Clenshaw_xscaled(Eigen::VectorXd((x.array() - 1)/2));
+                REQUIRE(y.size() == n);
+                REQUIRE(y2.size() == n);
+                double err = 0, err2 = 0, diff = 0;
+                for (int i = 0; i < n; ++i) {
+                    err = std::max(err, std::abs(y[i] - ce.y(x[i])));
+                    err2 = std::max(err2, std::abs(y2[i] - ce.y(x[i])));
+                    // Exactly the same result if it is the only point
+                    diff = std::max(diff, std::abs(ce.y(Eigen::VectorXd(x.segment(i, 1)))[0] - y[i]));
+                }
+                CAPTURE(n);
+                CHECK(err <= 2e-15*(degree + 1)*scale);
+                CHECK(err2 <= 2e-15*(degree + 1)*scale);
+                CHECK(diff == 0);
+            }
+        }
+        // No points outside of the output are written, and the output can be the input
+        auto ce = ChebyshevExpansion::factory(8, f, -1, 3);
+        for (int n = 0; n <= 40; ++n) {
+            std::vector<double> x(n + 2, 0.25);
+            x[0] = -99; x[n + 1] = 99;
+            simd::evaluate(ce.coef().data(), 8, -1, 3, x.data() + 1, x.data() + 1, n);
+            CHECK(x[0] == -99);
+            CHECK(x[n + 1] == 99);
+            for (int i = 1; i <= n; ++i) { CHECK(std::abs(x[i] - ce.y(0.25)) < 1e-14); }
+        }
+    });
+}
+
+TEST_CASE("Evaluation of a collection at many points", "[simd]") {
+    using namespace ChebTools;
+    auto pieces = wiggly_pieces();
+    ChebyshevCollection coll(pieces);
+    auto check = [](const ChebyshevCollection& c, const Eigen::VectorXd& x) {
+        Eigen::VectorXd y = c.y_unsafe(x);
+        REQUIRE(y.size() == x.size());
+        double err = 0;
+        for (auto i = 0; i < x.size(); ++i) { err = std::max(err, std::abs(y[i] - c.y_unsafe(x[i]))); }
+        return err;
+    };
+    for_each_simd_level([&] {
+        // Sorted, in reverse, and mixed
+        Eigen::VectorXd x = Eigen::VectorXd::LinSpaced(1001, -3, 3);
+        CHECK(check(coll, x) < 1e-13);
+        CHECK(check(coll, x.reverse()) < 1e-13);
+        Eigen::VectorXd mixed(x.size());
+        for (auto i = 0; i < x.size(); ++i) { mixed[i] = x[(i*389) % x.size()]; }
+        CHECK(check(coll, mixed) < 1e-13);
+        CHECK((coll(mixed) - coll.y_unsafe(mixed)).cwiseAbs().maxCoeff() == 0);
+        // The edges of the pieces, and no points at all
+        Eigen::VectorXd edges(pieces.size());
+        for (std::size_t i = 0; i < pieces.size(); ++i) { edges[i] = pieces[i].xmax(); }
+        CHECK(check(coll, edges) < 1e-13);
+        CHECK(coll(Eigen::VectorXd()).size() == 0);
+        // One piece, two pieces, pieces with different degrees, and a gap between pieces
+        auto f = [](double x) { return exp(x); };
+        auto a = ChebyshevExpansion::factory(12, f, 0, 1), b = ChebyshevExpansion::factory(7, f, 1, 1.5), c = ChebyshevExpansion::factory(9, f, 2, 3);
+        for (const auto& exps : std::vector<std::vector<ChebyshevExpansion>>{ { a }, { a, b }, { a, b, c }, { a, c } }) {
+            CHECK(check(ChebyshevCollection(exps), Eigen::VectorXd::LinSpaced(333, -0.1, 3.1)) < 1e-12);
+        }
+    });
+    Eigen::VectorXd bad = Eigen::VectorXd::LinSpaced(50, -3, 3);
+    bad[17] = 3.5;
+    CHECK_THROWS_AS(coll(bad), std::invalid_argument);
+    bad[17] = -3.5;
+    CHECK_THROWS_AS(coll(bad), std::invalid_argument);
+}
+
+TEST_CASE("Inversion of a monotonic expansion for many values", "[simd]") {
+    using namespace ChebTools;
+    struct Case { std::function<double(double)> f, df; double xmin, xmax; int degree; double tol; };
+    std::vector<Case> cases{
+        { [](double x) { return exp(x) + x; }, [](double x) { return exp(x) + 1; }, 0, 1, 16, 1e-14 },
+        { [](double x) { return 1e-12*exp(-2*x); }, [](double x) { return -2e-12*exp(-2*x); }, 2, 3, 16, 1e-13 },
+        { [](double x) { return 5 - 3*x; }, [](double) { return -3.0; }, -7, 9, 1, 1e-13 },
+        // Very steep at one side
+        { [](double x) { return exp(8*x); }, [](double x) { return 8*exp(8*x); }, 0, 1, 30, 1e-10 },
+    };
+    for_each_simd_level([&] {
+        for (std::size_t k = 0; k < cases.size(); ++k) {
+            const auto& t = cases[k];
+            CAPTURE(k);
+            auto ce = ChebyshevExpansion::factory(t.degree, t.f, t.xmin, t.xmax);
+            for (int n : { 0, 1, 5, 333 }) {
+                Eigen::VectorXd x = Eigen::VectorXd::LinSpaced(n, t.xmin, t.xmax), y(n);
+                for (int i = 0; i < n; ++i) { y[i] = ce.y(x[i]); }
+                Eigen::VectorXd sol = ce.monotonic_solvex(y);
+                REQUIRE(sol.size() == n);
+                double err = 0, diff = 0;
+                for (int i = 0; i < n; ++i) {
+                    err = std::max(err, std::abs(sol[i] - x[i]));
+                    diff = std::max(diff, std::abs(ce.monotonic_solvex(Eigen::VectorXd(y.segment(i, 1)))[0] - sol[i]));
+                }
+                CHECK(err < t.tol);
+                CHECK(diff == 0);
+            }
+        }
+        // The derivative is zero inside of the domain, or at one end of it
+        auto cubic = ChebyshevExpansion::factory(3, [](double x) { return x*x*x; }, -1, 1);
+        Eigen::VectorXd y = Eigen::VectorXd::LinSpaced(200, -1, 1), x = cubic.monotonic_solvex(y);
+        for (int i = 0; i < 200; ++i) { CHECK(std::abs(x[i] - std::cbrt(y[i])) < 1e-12); }
+        auto parabola = ChebyshevExpansion::factory(2, [](double x) { return x*x; }, 0, 1);
+        y = Eigen::VectorXd::LinSpaced(200, 0, 1); x = parabola.monotonic_solvex(y);
+        for (int i = 0; i < 200; ++i) { CHECK(std::abs(x[i] - sqrt(y[i])) < 1e-13); }
+    });
+    auto ce = ChebyshevExpansion::factory(8, [](double x) { return exp(x); }, 0, 1);
+    CHECK_THROWS_AS(ce.monotonic_solvex(Eigen::VectorXd(Eigen::VectorXd::LinSpaced(9, 0.9, 2))), std::invalid_argument);
+    CHECK_THROWS_AS(ce.monotonic_solvex(Eigen::VectorXd(Eigen::VectorXd::LinSpaced(9, 1.1, 2.8))), std::invalid_argument);
+    Eigen::VectorXd nan = Eigen::VectorXd::Constant(3, 2.0); nan[1] = std::nan("");
+    CHECK_THROWS_AS(ce.monotonic_solvex(nan), std::invalid_argument);
+    CHECK_THROWS_AS(ChebyshevExpansion(std::vector<double>{ 1 }, 0, 1).monotonic_solvex(Eigen::VectorXd(Eigen::VectorXd::Constant(3, 2.0))), std::invalid_argument);
+}
+
+TEST_CASE("Inverse of a monotonic collection", "[simd]") {
+    using namespace ChebTools;
+    for_each_simd_level([&] {
+        for (bool decreasing : { false, true }) {
+            auto f = [&](double x) { return decreasing ? exp(-x) - x : exp(x) + x; };
+            CAPTURE(decreasing);
+            ChebyshevCollection coll(ChebyshevExpansion::dyadic_splitting<std::vector<ChebyshevExpansion>>(12, f, -2, 3, 3, 1e-13, 8));
+            REQUIRE(coll.get_exps().size() > 2);
+            auto inv = coll.make_inverse(12, -2, 3, 3, 1e-13, 10, true);
+            auto slow = coll.make_inverse(12, -2, 3, 3, 1e-13, 10, false);
+            CHECK(inv.get_exps().size() == slow.get_exps().size());
+            for (double x : Eigen::ArrayXd::LinSpaced(301, -2, 3)) {
+                CHECK(std::abs(inv.y_unsafe(f(x)) - x) < 1e-11);
+            }
+        }
+    });
+    // The range of x is only a part of the collection
+    ChebyshevCollection coll(ChebyshevExpansion::dyadic_splitting<std::vector<ChebyshevExpansion>>(12, [](double x) { return exp(x); }, -2, 3, 3, 1e-13, 8));
+    auto part = coll.make_inverse(12, -0.5, 1.2, 3, 1e-13, 10, true);
+    CHECK(std::abs(part(1.0)) < 1e-12);
+    // y(x) is not one-to-one
+    ChebyshevCollection sine(ChebyshevExpansion::dyadic_splitting<std::vector<ChebyshevExpansion>>(12, [](double x) { return sin(x); }, 0, 8, 3, 1e-13, 8));
+    CHECK_THROWS_AS(sine.make_inverse(12, 0.5, 7, 3, 1e-13, 10, true), std::invalid_argument);
+}
