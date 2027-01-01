@@ -51,7 +51,7 @@ namespace ChebTools {
         std::unordered_map<int, Eigen::ArrayXd> store;
         
         Eigen::ArrayXd calc_coeffs(int n){
-            Eigen::ArrayXd c(n+1);
+            Eigen::ArrayXd c = Eigen::ArrayXd::Zero(n+1); // every other coefficient stays zero
             for (auto k = 0; k <= floor(n/2.0); ++k){
                 c[n-2*k] = pow(-1.0, k)*exp2(n-2*k-1)*static_cast<double>(n)/static_cast<double>(n-k)*binomialCoefficient(n-k, k);
             }
@@ -518,6 +518,7 @@ namespace ChebTools {
     double ChebyshevExpansion::y_Clenshaw_xscaled(const double xscaled) const {
         // See https://en.wikipedia.org/wiki/Clenshaw_algorithm#Special_case_for_Chebyshev_series
         std::size_t Norder = m_c.size() - 1;
+        if (Norder == 0) { return m_c[0]; }
         double u_k = 0, u_kp1 = m_c[Norder], u_kp2 = 0;
         int k = 0;
         for (k = static_cast<int>(Norder) - 1; k >= 1; --k) {
@@ -568,16 +569,16 @@ namespace ChebTools {
     }
     vectype ChebyshevExpansion::y_Clenshaw_xscaled(const vectype &xscaled) const {
         const std::size_t Norder = m_c.size() - 1;
-        vectype u_k, u_kp1(xscaled.size()), u_kp2(xscaled.size());
+        if (Norder == 0) { return vectype::Constant(xscaled.size(), m_c[0]); }
+        vectype u_k(xscaled.size()), u_kp1(xscaled.size()), u_kp2(xscaled.size());
         u_kp1.fill(m_c[Norder]); u_kp2.fill(0);
         for (int k = static_cast<int>(Norder) - 1; k >= 1; --k) {
             u_k = 2 * xscaled.array()*u_kp1.array() - u_kp2.array() + m_c(k);
-            // Update summation values for all but the last step
-            if (k > 1) {
-                u_kp2 = u_kp1; u_kp1 = u_k;
-            }
+            // Shift the values by swapping buffers; the old u_kp2 is overwritten in the next step
+            u_kp2.swap(u_kp1); u_kp1.swap(u_k);
         }
-        return xscaled.array()*u_k.array() - u_kp1.array() + m_c(0);
+        // For degree 1 the loop does not run, and u_kp1 and u_kp2 still have their initial values
+        return xscaled.array()*u_kp1.array() - u_kp2.array() + m_c(0);
     }
 
     Eigen::MatrixXd ChebyshevExpansion::companion_matrix(const Eigen::VectorXd &coeffs) const {
@@ -645,7 +646,7 @@ namespace ChebTools {
                 }
                 bool in1 = inbetween(x_1, x_3, root1), in2 = inbetween(x_1, x_3, root2);
                 const ChebyshevExpansion &e = *this;
-                auto secant = [e](double a, double ya, double b, double yb, double yeps = 1e-14, double xeps = 1e-14) {
+                auto secant = [&e](double a, double ya, double b, double yb, double yeps = 1e-14, double xeps = 1e-14) {
                     auto c = b - yb*(b - a) / (yb - ya);
                     auto yc = e.y_Clenshaw_xscaled(c);
                     for (auto i = 0; i < 50; ++i){
@@ -774,7 +775,7 @@ namespace ChebTools {
         We don't use the eigenvalue method because it is too slow
         */
         auto& e = *this;
-        auto secant = [e,y](double a, double ya, double b, double yb, double yeps = 1e-14, double xeps = 1e-14) {
+        auto secant = [&e,y](double a, double ya, double b, double yb, double yeps = 1e-14, double xeps = 1e-14) {
             double c, yc;
             for (auto i = 0; i < 50; ++i) {
                 c = b - yb * (b - a) / (yb - ya);
